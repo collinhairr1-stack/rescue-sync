@@ -32,19 +32,19 @@ def compute_days_metrics(attrs: dict[str, Any], now: datetime) -> dict[str, int 
     days_in_shelter = (
         max(0, (now - intake_dt).days) if intake_dt is not None else None
     )
-
     euthanasia_dt = parse_iso_date(attrs.get("killDate"))
     days_to_euthanasia = (
         (euthanasia_dt - now).days if euthanasia_dt is not None else None
     )
-
     return {
         "days_in_shelter": days_in_shelter,
         "days_to_euthanasia": days_to_euthanasia,
     }
 
 
-def index_included(included_items: list[dict[str, Any]] | None) -> dict[tuple[str, str], dict[str, Any]]:
+def index_included(
+    included_items: list[dict[str, Any]] | None,
+) -> dict[tuple[str, str], dict[str, Any]]:
     lookup: dict[tuple[str, str], dict[str, Any]] = {}
     for item in included_items or []:
         item_type = item.get("type")
@@ -106,7 +106,7 @@ def normalize_animal(
     ]
     photo_urls = [u for u in photo_urls if u]
 
-    return {
+    record: dict[str, Any] = {
         "source": "rescuegroups",
         "external_id": str(animal.get("id")),
         "name": attrs.get("name"),
@@ -120,37 +120,62 @@ def normalize_animal(
         "shelter_name": primary_org.get("name"),
         "found_date": attrs.get("foundDate"),
         "created_date": attrs.get("createdDate"),
-        "kill_date": attrs.get("killDate"),
-        "kill_reason": attrs.get("killReason"),
         "days_in_shelter": metrics["days_in_shelter"],
-        "days_to_euthanasia": metrics["days_to_euthanasia"],
         "photo_url": photo_urls[0] if photo_urls else None,
         "photo_urls": photo_urls,
         "url": attrs.get("url"),
     }
 
+    if attrs.get("killDate"):
+        record["kill_date"] = attrs.get("killDate")
+    if attrs.get("killReason"):
+        record["kill_reason"] = attrs.get("killReason")
+    if metrics["days_to_euthanasia"] is not None:
+        record["days_to_euthanasia"] = metrics["days_to_euthanasia"]
 
-def build_search_payload() -> dict[str, Any]:
+    return record
+
+
+def build_search_payload(states: list[str] | None = None) -> dict[str, Any]:
+    filters: list[dict[str, Any]] = [
+        {
+            "fieldName": "statuses.name",
+            "operation": "equal",
+            "criteria": ["Available"],
+        },
+        {
+            "fieldName": "species.singular",
+            "operation": "equal",
+            "criteria": ["Dog", "Cat"],
+        },
+    ]
+
+    if states:
+        filters.append(
+            {
+                "fieldName": "locations.state",
+                "operation": "equal",
+                "criteria": states,
+            }
+        )
+        filter_processing = "1 AND 2 AND 3"
+    else:
+        filter_processing = "1 AND 2"
+
     return {
         "data": {
-            "filters": [
-                {
-                    "fieldName": "statuses.name",
-                    "operation": "equal",
-                    "criteria": ["Available"],
-                },
-                {
-                    "fieldName": "species.singular",
-                    "operation": "equal",
-                    "criteria": ["Dog", "Cat"],
-                },
-            ],
-            "filterProcessing": "1 AND 2",
+            "filters": filters,
+            "filterProcessing": filter_processing,
         }
     }
 
 
-def fetch_page(api_key: str, limit: int = 250, page: int = 1) -> dict[str, Any]:
+def fetch_page(
+    api_key: str,
+    limit: int = 250,
+    page: int = 1,
+    states: list[str] | None = None,
+) -> dict[str, Any]:
     query_str = urlencode(
         {
             "limit": limit,
@@ -159,14 +184,12 @@ def fetch_page(api_key: str, limit: int = 250, page: int = 1) -> dict[str, Any]:
         }
     )
     url = f"{BASE_URL}{SEARCH_PATH}?{query_str}"
-    body = json.dumps(build_search_payload()).encode("utf-8")
-
+    body = json.dumps(build_search_payload(states=states)).encode("utf-8")
     headers = {
         "Authorization": api_key,
         "Content-Type": "application/vnd.api+json",
         "Accept": "application/vnd.api+json",
     }
-
     req = Request(url, data=body, headers=headers, method="POST")
     with urlopen(req, timeout=30) as resp:
         return json.loads(resp.read().decode("utf-8"))
@@ -185,7 +208,6 @@ def upsert_to_supabase(
         "Content-Type": "application/json",
         "Prefer": "resolution=merge-duplicates,return=minimal",
     }
-
     for i in range(0, len(records), batch_size):
         batch = records[i : i + batch_size]
         payload = json.dumps(batch).encode("utf-8")
@@ -200,20 +222,29 @@ def run_sync(
     supabase_url: str,
     supabase_service_key: str,
     limit: int = 250,
-    max_pages: int = 20,
+    max_pages: int = 40,
+    states: list[str] | None = None,
 ) -> int:
     now = datetime.now(timezone.utc)
     total_synced = 0
 
     for page in range(1, max_pages + 1):
-        payload = fetch_page(api_key=rg_api_key, limit=limit, page=page)
+        payload = fetch_page(
+            api_key=rg_api_key,
+            limit=limit,
+            page=page,
+            states=states,
+        )
+        meta = payload.get("meta") or {}
+        if page == 1:
+            print(f"RescueGroups meta: {json.dumps(meta)}")
+
         data = payload.get("data") or []
         if not data:
             break
 
         included_map = index_included(payload.get("included"))
         normalized = [normalize_animal(animal, included_map, now) for animal in data]
-
         upsert_to_supabase(
             records=normalized,
             supabase_url=supabase_url,
@@ -222,8 +253,7 @@ def run_sync(
         total_synced += len(normalized)
         print(f"Page {page}: synced {len(normalized)} animals (total: {total_synced})")
 
-        meta = payload.get("meta") or {}
-        total_pages = meta.get("pages")
+        total_pages = meta.get("pages") or meta.get("pageCount")
         if total_pages and page >= int(total_pages):
             break
 
@@ -242,11 +272,17 @@ if __name__ == "__main__":
             "Set RESCUEGROUPS_API_KEY, SUPABASE_URL, and SUPABASE_SERVICE_ROLE_KEY."
         )
 
+    raw_states = os.environ.get("TARGET_STATES", "NC").strip()
+    states_filter = [s.strip().upper() for s in raw_states.split(",") if s.strip()] or None
+    page_limit = int(os.environ.get("RG_LIMIT", "250"))
+    max_pages = int(os.environ.get("RG_MAX_PAGES", "40"))
+
     count = run_sync(
         rg_api_key=rg_key,
         supabase_url=sb_url,
         supabase_service_key=sb_key,
-        limit=250,
-        max_pages=10,
+        limit=page_limit,
+        max_pages=max_pages,
+        states=states_filter,
     )
     print(f"Sync complete. Upserted {count} records into Supabase.")
