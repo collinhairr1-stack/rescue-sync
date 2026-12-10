@@ -17,9 +17,21 @@ jobs:
         with:
           python-version: "3.12"
 
+      - name: Install Python dependencies
+        run: pip install -r requirements.txt
+
       - name: Run RescueGroups ingestion
         env:
           RESCUEGROUPS_API_KEY: ${{ secrets.RESCUEGROUPS_API_KEY }}
           SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
           SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
         run: python ingest_rescuegroups.py
+
+      - name: Parse urgency inbox
+        env:
+          URGENCY_IMAP_HOST: imap.gmail.com
+          URGENCY_EMAIL_USER: ${{ secrets.URGENCY_EMAIL_USER }}
+          URGENCY_EMAIL_APP_PASSWORD: ${{ secrets.URGENCY_EMAIL_APP_PASSWORD }}
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
+        run: python parse_urgency_inbox.py
