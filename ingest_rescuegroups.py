@@ -3,6 +3,7 @@ import json
 import os
 import time
 from typing import Any
+from urllib.error import HTTPError
 from urllib.parse import urlencode
 from urllib.request import Request, urlopen
 
@@ -212,9 +213,17 @@ def upsert_to_supabase(
         batch = records[i : i + batch_size]
         payload = json.dumps(batch).encode("utf-8")
         req = Request(endpoint, data=payload, headers=headers, method="POST")
-        with urlopen(req, timeout=30) as resp:
-            if resp.status not in (200, 201, 204):
-                raise RuntimeError(f"Supabase upsert failed with HTTP {resp.status}")
+        try:
+            with urlopen(req, timeout=30) as resp:
+                if resp.status not in (200, 201, 204):
+                    raise RuntimeError(f"Supabase upsert failed with HTTP {resp.status}")
+        except HTTPError as err:
+            error_body = err.read().decode("utf-8", errors="replace")
+            print(f"Supabase error response: {error_body}")
+            if batch:
+                print(f"Sample record keys: {list(batch[0].keys())}")
+                print(f"Sample record: {json.dumps(batch[0], default=str)}")
+            raise
 
 
 def run_sync(
