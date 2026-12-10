@@ -1,6 +1,7 @@
 from datetime import datetime, timezone
 import json
 import os
+import re
 import time
 from typing import Any
 from urllib.error import HTTPError
@@ -73,6 +74,44 @@ def resolve_relationships(
     return resolved
 
 
+def extract_shelter_address(loc: dict[str, Any], org: dict[str, Any]) -> str | None:
+    for candidate in (
+        loc.get("street"),
+        loc.get("address"),
+        org.get("street"),
+        org.get("address"),
+    ):
+        if isinstance(candidate, str) and candidate.strip():
+            parts = [candidate.strip()]
+            city = loc.get("city") or org.get("city")
+            state = loc.get("state") or org.get("state")
+            postal = loc.get("postalcode") or org.get("postalcode")
+            tail = ", ".join(p for p in [city, state] if p)
+            if postal:
+                tail = f"{tail} {postal}".strip()
+            if tail:
+                parts.append(tail)
+            return ", ".join(parts)
+    return None
+
+
+def extract_shelter_contact(org: dict[str, Any], loc: dict[str, Any]) -> str | None:
+    contacts: list[str] = []
+    for key in ("email", "rescueEmail", "phone", "rescuePhone", "website", "facebookUrl"):
+        val = org.get(key) or loc.get(key)
+        if isinstance(val, str) and val.strip() and val.strip() not in contacts:
+            contacts.append(val.strip())
+    return " | ".join(contacts) if contacts else None
+
+
+def infer_county(shelter_name: str | None, city_state: str | None) -> str | None:
+    combined = f"{shelter_name or ''} {city_state or ''}"
+    match = re.search(r"\b([A-Za-z][A-Za-z\s.'-]{1,30}?)\s+County\b", combined, flags=re.IGNORECASE)
+    if match:
+        return f"{match.group(1).strip().title()} County"
+    return None
+
+
 def normalize_animal(
     animal: dict[str, Any],
     included_map: dict[tuple[str, str], dict[str, Any]],
@@ -107,9 +146,10 @@ def normalize_animal(
     ]
     photo_urls = [u for u in photo_urls if u]
 
-    # Always include the exact same keys on every record so PostgREST (PGRST102)
-    # sees uniform object keys across every row in each batch.
-    return {
+    city_state = primary_loc.get("citystate") or attrs.get("locationCitystate")
+    shelter_name = primary_org.get("name")
+
+    raw_record: dict[str, Any] = {
         "source": "rescuegroups",
         "external_id": str(animal.get("id")),
         "name": attrs.get("name"),
@@ -118,9 +158,12 @@ def normalize_animal(
         "age_group": attrs.get("ageGroup"),
         "sex": attrs.get("sex"),
         "postal_code": primary_loc.get("postalcode") or attrs.get("locationPostalcode"),
-        "city_state": primary_loc.get("citystate") or attrs.get("locationCitystate"),
+        "city_state": city_state,
         "state": primary_loc.get("state") or attrs.get("locationState"),
-        "shelter_name": primary_org.get("name"),
+        "shelter_name": shelter_name,
+        "shelter_county": infer_county(shelter_name, city_state),
+        "shelter_address": extract_shelter_address(primary_loc, primary_org),
+        "shelter_contact": extract_shelter_contact(primary_org, primary_loc),
         "found_date": attrs.get("foundDate"),
         "created_date": attrs.get("createdDate"),
         "kill_date": attrs.get("killDate"),
@@ -131,6 +174,20 @@ def normalize_animal(
         "photo_urls": photo_urls,
         "url": attrs.get("url"),
     }
+
+    # Drop None values so repulls never wipe existing triage/urgency data with NULL
+    return {k: v for k, v in raw_record.items() if v is not None}
+
+
+def make_uniform_batch(records: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    all_keys: list[str] = []
+    seen: set[str] = set()
+    for rec in records:
+        for k in rec.keys():
+            if k not in seen:
+                seen.add(k)
+                all_keys.append(k)
+    return [{k: rec.get(k) for k in all_keys} for rec in records]
 
 
 def build_search_payload(states: list[str] | None = None) -> dict[str, Any]:
@@ -206,7 +263,7 @@ def upsert_to_supabase(
         "Prefer": "resolution=merge-duplicates,return=minimal",
     }
     for i in range(0, len(records), batch_size):
-        batch = records[i : i + batch_size]
+        batch = make_uniform_batch(records[i : i + batch_size])
         payload = json.dumps(batch).encode("utf-8")
         req = Request(endpoint, data=payload, headers=headers, method="POST")
         try:
