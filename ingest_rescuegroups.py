@@ -107,7 +107,9 @@ def normalize_animal(
     ]
     photo_urls = [u for u in photo_urls if u]
 
-    record: dict[str, Any] = {
+    # Always include the exact same keys on every record so PostgREST (PGRST102)
+    # sees uniform object keys across every row in each batch.
+    return {
         "source": "rescuegroups",
         "external_id": str(animal.get("id")),
         "name": attrs.get("name"),
@@ -121,20 +123,14 @@ def normalize_animal(
         "shelter_name": primary_org.get("name"),
         "found_date": attrs.get("foundDate"),
         "created_date": attrs.get("createdDate"),
+        "kill_date": attrs.get("killDate"),
+        "kill_reason": attrs.get("killReason"),
         "days_in_shelter": metrics["days_in_shelter"],
+        "days_to_euthanasia": metrics["days_to_euthanasia"],
         "photo_url": photo_urls[0] if photo_urls else None,
         "photo_urls": photo_urls,
         "url": attrs.get("url"),
     }
-
-    if attrs.get("killDate"):
-        record["kill_date"] = attrs.get("killDate")
-    if attrs.get("killReason"):
-        record["kill_reason"] = attrs.get("killReason")
-    if metrics["days_to_euthanasia"] is not None:
-        record["days_to_euthanasia"] = metrics["days_to_euthanasia"]
-
-    return record
 
 
 def build_search_payload(states: list[str] | None = None) -> dict[str, Any]:
